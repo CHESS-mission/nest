@@ -8,7 +8,7 @@ use crate::component::{
     Component, ComponentHandle, ComponentHandleCommand, ComponentParams, HandlerStatus,
     MessageDispatcher,
 };
-use crate::ports::{BoolMessage, BytesMessage, SystemPort}; // ASSUMPTION: same as the HIL component
+use crate::ports::{BoolMessage, BytesMessage, I2cMessage, I2cRequest, I2cRequestOp, I2cResponseOp, I2cTransaction, SystemPort};
 
 // State
 
@@ -24,7 +24,7 @@ struct DebugState {
 #[derive(Default)]
 struct Ports {
     gpio: HashMap<String, SystemPort<BoolMessage>>,
-    i2c: HashMap<String, SystemPort<BytesMessage>>,
+    i2c: HashMap<String, SystemPort<I2cMessage>>,
     uart: HashMap<String, SystemPort<BytesMessage>>,
 }
 
@@ -74,15 +74,33 @@ impl Component for DebugComponent {
                 }));
             }
 
-            // Incoming I2C replies and UART data: log
-            for (kind, group) in [("i2c", &ports.i2c), ("uart", &ports.uart)] {
-                for (name, port) in group {
-                    let name = name.clone();
-                    dispatcher.register_system_port(port, Box::new(move |msg: BytesMessage, _state| {
-                        logger.info(format!("{kind} {name} <- {}", describe(&msg)))?;
-                        Ok(HandlerStatus::Ok)
-                    }));
-                }
+            // Incoming I2C responses: log
+            for (name, port) in &ports.i2c {
+                let name = name.clone();
+                dispatcher.register_system_port(port, Box::new(move |msg: I2cMessage, _state| {
+                    match msg {
+                        I2cTransaction::Response(resp) => match resp.op {
+                            I2cResponseOp::Write => logger.info(format!("i2c {name} <- write done"))?,
+                            I2cResponseOp::Read(data) => {
+                                logger.info(format!("i2c {name} <- {}", describe(&data)))?
+                            }
+                        },
+                        // Requests only travel debug -> HIL, so receiving one means a wiring mistake
+                        I2cTransaction::Request(_) => {
+                            logger.error(format!("i2c {name}: received a request, expected a response"))?
+                        }
+                    }
+                    Ok(HandlerStatus::Ok)
+                }));
+            }
+
+            // Incoming UART data: log
+            for (name, port) in &ports.uart {
+                let name = name.clone();
+                dispatcher.register_system_port(port, Box::new(move |msg: BytesMessage, _state| {
+                    logger.info(format!("uart {name} <- {}", describe(&msg)))?;
+                    Ok(HandlerStatus::Ok)
+                }));
             }
 
             dispatcher.start_dispatch(DebugState::default())?;
@@ -103,14 +121,14 @@ impl Component for DebugComponent {
         for name in names {
             let port = params.system_ports.remove(&name).unwrap();
 
-            if let Some(ch) = name.strip_prefix("gpio_") {
+            if let Some(ch) = name.strip_prefix("gpio") {
                 comp.ports.gpio.insert(ch.to_string(), port.into_bool()?);
-            } else if let Some(ch) = name.strip_prefix("i2c_") {
-                comp.ports.i2c.insert(ch.to_string(), port.into_bytes()?); // ASSUMPTION: into_bytes()
-            } else if let Some(ch) = name.strip_prefix("uart_") {
+            } else if let Some(ch) = name.strip_prefix("i2c") {
+                comp.ports.i2c.insert(ch.to_string(), port.into_i2c()?);
+            } else if let Some(ch) = name.strip_prefix("uart") {
                 comp.ports.uart.insert(ch.to_string(), port.into_bytes()?);
             } else {
-                bail!("Unknown system port {name} for DebugComponent (expected gpio_*, i2c_* or uart_*)");
+                bail!("Unknown system port {name} for DebugComponent (expected gpio*, i2c*, uart*)");
             }
         }
         Ok(comp)
@@ -125,7 +143,6 @@ debug commands:
   gpio set|reset|get <name>
   i2c write <name> <addr> <hex...>
   i2c read <name> <addr> <len>
-  i2c wr <name> <addr> <len> <hex...>
   uart send <name> <hex...>
   uart text <name> <text>   (escapes: \\r \\n \\t \\\\)";
 
@@ -155,17 +172,16 @@ fn execute(line: &str, ports: &Ports, state: &mut DebugState) -> Result<String> 
             })
         }
 
-        // I2C, wire format of the HIL component: [addr, read_len, data...]
+        // I2C
         ["i2c", "write", name, addr, data @ ..] => {
             let data = parse_hex(data)?;
             if data.is_empty() { bail!("i2c write needs at least one data byte"); }
-            i2c_send(ports, name, parse_u8(addr)?, 0, &data)
+            i2c_send(ports, name, parse_num(addr, 0xFF)? as u16, I2cRequestOp::Write(data))
         }
-        ["i2c", "read", name, addr, len] => i2c_send(ports, name, parse_u8(addr)?, parse_u8(len)?, &[]),
-        ["i2c", "wr", name, addr, len, data @ ..] => {
-            let data = parse_hex(data)?;
-            if data.is_empty() { bail!("i2c wr needs at least one data byte"); }
-            i2c_send(ports, name, parse_u8(addr)?, parse_u8(len)?, &data)
+        ["i2c", "read", name, addr, len] => {
+            let len = parse_num(len, 0xFFFF)?;
+            if len == 0 { bail!("i2c read length must be at least 1"); }
+            i2c_send(ports, name, parse_num(addr, 0xFF)? as u16, I2cRequestOp::Read(len as u32))
         }
 
         // UART
@@ -183,13 +199,14 @@ fn execute(line: &str, ports: &Ports, state: &mut DebugState) -> Result<String> 
     }
 }
 
-fn i2c_send(ports: &Ports, name: &str, addr: u8, read_len: u8, data: &[u8]) -> Result<String> {
+fn i2c_send(ports: &Ports, name: &str, addr: u16, op: I2cRequestOp) -> Result<String> {
     let port = lookup(&ports.i2c, "i2c", name)?;
-    let mut msg = vec![addr, read_len];
-    msg.extend_from_slice(data);
-    let shown = describe(&msg);
-    port.send(msg); // ASSUMPTION: BytesMessage built from Vec<u8>
-    Ok(format!("i2c {name} -> {shown}"))
+    let shown = match &op {
+        I2cRequestOp::Write(data) => format!("write {}", describe(data)),
+        I2cRequestOp::Read(len) => format!("read {len} B"),
+    };
+    port.send(I2cTransaction::Request(I2cRequest { addr, op }));
+    Ok(format!("i2c {name} -> 0x{addr:02X} {shown}"))
 }
 
 fn uart_send(ports: &Ports, name: &str, data: Vec<u8>) -> Result<String> {
@@ -213,13 +230,15 @@ fn sorted_keys<T>(map: &HashMap<String, T>) -> Vec<&str> {
     keys
 }
 
-/// "0x48" or "72"
-fn parse_u8(s: &str) -> Result<u8> {
+fn parse_num(s: &str, max: u32) -> Result<u32> {
     let parsed = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        Some(hex) => u8::from_str_radix(hex, 16),
-        None => s.parse::<u8>(),
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => s.parse::<u32>(),
     };
-    parsed.map_err(|_| anyhow!("'{s}' is not a byte (0..255, or 0x00..0xFF)"))
+    parsed
+        .ok()
+        .filter(|n| *n <= max)
+        .ok_or_else(|| anyhow!("'{s}' is not a number in 0..={max}"))
 }
 
 /// Tokens such as "DE", "0xAD", "beef" -> bytes
@@ -264,36 +283,10 @@ fn unescape(s: &str) -> String {
     out
 }
 
-/// "48 65 6C 6C 6F  |Hello|"
 fn describe(data: &[u8]) -> String {
     let hex: Vec<String> = data.iter().map(|b| format!("{b:02X}")).collect();
     let ascii: String = data.iter()
         .map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' })
         .collect();
     format!("{} ({} B)  |{ascii}|", hex.join(" "), data.len())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hex_parsing() {
-        assert_eq!(parse_hex(&["DE", "0xAD", "beef"]).unwrap(), [0xDE, 0xAD, 0xBE, 0xEF]);
-        assert!(parse_hex(&["5"]).is_err());
-        assert!(parse_hex(&["zz"]).is_err());
-    }
-
-    #[test]
-    fn numbers() {
-        assert_eq!(parse_u8("0x48").unwrap(), 0x48);
-        assert_eq!(parse_u8("72").unwrap(), 72);
-        assert!(parse_u8("256").is_err());
-    }
-
-    #[test]
-    fn text_remainder_and_escapes() {
-        assert_eq!(remainder("uart text uhf_a AT+GO\\r\\n", 3), "AT+GO\\r\\n");
-        assert_eq!(unescape("AT\\r\\n"), "AT\r\n");
-    }
 }

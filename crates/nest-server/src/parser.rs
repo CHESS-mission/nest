@@ -328,6 +328,7 @@ impl FromStr for ComponentTypeSpec {
             "wasm" => ComponentTypeSpec::Wasm,
             "mux" => ComponentTypeSpec::Mux,
             "hil" => ComponentTypeSpec::Hil,
+            "debug" => ComponentTypeSpec::Debug,
             _ => return Err(ParserError::InvalidType("Unknown component type")),
         })
     }

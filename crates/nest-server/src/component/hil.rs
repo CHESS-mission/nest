@@ -2,14 +2,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, Error, anyhow, bail};
 use serde::Deserialize;
 
 use crate::component::{
     Component, ComponentHandle, ComponentHandleCommand, ComponentParams, HandlerStatus,
     MessageDispatcher,
 };
-use crate::ports::{BoolMessage, BytesMessage, SystemPort}; // ASSUMPTION: BytesMessage exists (Vec<u8>-like)
+use crate::ports::{BoolMessage, BytesMessage, I2cMessage, I2cRequestOp, I2cResponse, I2cResponseOp, I2cTransaction, SystemPort};
 
 pub mod bridge;
 pub mod error;
@@ -31,9 +31,9 @@ struct I2cConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UartConfig {
-    baudrate: u32,
-    stop_bits: String, // "1" | "2"
-    parity: String,    // "none" | "even" | "odd"
+    baudrate: u32,  // b/s
+    stopbits: u8,   // "1" | "2"
+    parity: String, // "none" | "even" | "odd"
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -47,14 +47,19 @@ pub struct HilConfig {
 
 // State
 
-struct HilState {
-    connected: bool,
-}
+struct HilState {}
 
 // Component
 
-struct GpioPort { channel: GpioChannel, port: SystemPort<BoolMessage> }
-struct I2cPort  { channel: I2cChannel, speed: I2cSpeed, port: SystemPort<BytesMessage> }
+struct GpioPort {
+    channel: GpioChannel,
+    port: SystemPort<BoolMessage>
+}
+struct I2cPort  {
+    channel: I2cChannel,
+    speed: I2cSpeed,
+    port: SystemPort<I2cMessage>
+}
 struct UartPort {
     channel: UartChannel,
     baudrate: u32,
@@ -133,18 +138,16 @@ impl Component for HilComponent {
             for i in &self.i2c {
                 let (bridge, rt, channel) = (bridge.clone(), rt.clone(), i.channel);
                 let reply_port = i.port.clone();
-                dispatcher.register_system_port(&i.port, Box::new(move |msg: BytesMessage, _state| {
+                dispatcher.register_system_port(&i.port, Box::new(move |msg: I2cMessage, _state| {
                     match rt.block_on(i2c_transaction(&bridge, channel, &msg)) {
-                        Ok(Some(reply)) => reply_port.send(reply),
-                        Ok(None) => {}
-                        // Transient bus errors (NACK, timeout) are logged, not fatal
+                        Ok(response) => reply_port.send(I2cTransaction::Response(I2cResponse { op: response })),
                         Err(e) => logger.error(format!("I2C {channel:?}: {e}"))?,
                     }
                     Ok(HandlerStatus::Ok)
                 }));
             }
 
-            dispatcher.start_dispatch(HilState { connected: true })?;
+            dispatcher.start_dispatch(HilState {})?;
 
             // Detach listeners so the bridge can shut down cleanly
             for u in &self.uart {
@@ -168,49 +171,50 @@ impl Component for HilComponent {
         for name in names {
             let port = params.system_ports.remove(&name).unwrap();
 
-            if let Some(ch) = name.strip_prefix("gpio_") {
-                let channel = parse_gpio(ch).ok_or_else(|| anyhow!("Unknown GPIO channel '{ch}'"))?;
+            if let Some(channel) = parse_gpio(&name) {
                 comp.gpio.push(GpioPort { channel, port: port.into_bool()? });
-            } else if let Some(ch) = name.strip_prefix("i2c_") {
-                let channel = parse_i2c(ch).ok_or_else(|| anyhow!("Unknown I2C channel '{ch}'"))?;
-                let cfg = config.i2c.get(ch).ok_or_else(|| anyhow!("Missing i2c config for '{ch}'"))?;
+            } else if let Some(channel) = parse_i2c(&name) {
+                let key = i2c_key(channel);
+                let cfg = config.i2c.get(key)
+                    .ok_or_else(|| anyhow!("Missing i2c config '{key}' for port '{name}'"))?;
                 let speed = match cfg.speed.to_lowercase().as_str() {
                     "slow" => I2cSpeed::Slow,
                     "fast" => I2cSpeed::Fast,
-                    s => bail!("Invalid I2C speed '{s}' (expected slow or fast)"),
+                    s => bail!("Invalid I2C speed '{s}' for '{key}' (expected slow or fast)"),
                 };
-                comp.i2c.push(I2cPort { channel, speed, port: port.into_bytes()? }); // ASSUMPTION: into_bytes()
-            } else if let Some(ch) = name.strip_prefix("uart_") {
-                let channel = parse_uart(ch).ok_or_else(|| anyhow!("Unknown UART channel '{ch}'"))?;
-                let cfg = config.uart.get(ch).ok_or_else(|| anyhow!("Missing uart config for '{ch}'"))?;
-                let stop_bits = match cfg.stop_bits.as_str() {
-                    "1" => UartStopBits::One,
-                    "2" => UartStopBits::Two,
-                    s => bail!("Invalid UART stop bits '{s}' (expected 1 or 2)"),
+                comp.i2c.push(I2cPort { channel, speed, port: port.into_i2c()? });
+            } else if let Some(channel) = parse_uart(&name) {
+                let key = uart_key(channel);
+                let cfg = config.uart.get(key)
+                    .ok_or_else(|| anyhow!("Missing uart config '{key}' for port '{name}'"))?;
+                let stop_bits = match cfg.stopbits {
+                    1 => UartStopBits::One,
+                    2 => UartStopBits::Two,
+                    s => bail!("Invalid UART stopbits '{s}' for '{key}' (expected 1 or 2)"),
                 };
                 let parity = match cfg.parity.to_lowercase().as_str() {
                     "none" => UartParity::No,
                     "even" => UartParity::Even,
                     "odd" => UartParity::Odd,
-                    s => bail!("Invalid UART parity '{s}' (expected none, even or odd)"),
+                    s => bail!("Invalid UART parity '{s}' for '{key}' (expected none, even or odd)"),
                 };
                 comp.uart.push(UartPort {
                     channel, baudrate: cfg.baudrate, stop_bits, parity, port: port.into_bytes()?,
                 });
             } else {
-                bail!("Unknown system port {name} for HilComponent");
+                bail!("Unknown system port '{name}' for HilComponent");
             }
         }
 
         // Config entries without a matching port are almost certainly typos
         for key in config.i2c.keys() {
-            if parse_i2c(key).is_none() || !comp.i2c.iter().any(|p| Some(p.channel) == parse_i2c(key)) {
-                bail!("i2c config '{key}' has no matching 'i2c_{key}' port");
+            if !comp.i2c.iter().any(|p| i2c_key(p.channel) == key) {
+                bail!("i2c config '{key}' does not match any declared i2c port");
             }
         }
         for key in config.uart.keys() {
-            if parse_uart(key).is_none() || !comp.uart.iter().any(|p| Some(p.channel) == parse_uart(key)) {
-                bail!("uart config '{key}' has no matching 'uart_{key}' port");
+            if !comp.uart.iter().any(|p| uart_key(p.channel) == key) {
+                bail!("uart config '{key}' does not match any declared uart port");
             }
         }
 
@@ -218,40 +222,63 @@ impl Component for HilComponent {
     }
 }
 
-/// Message format: [addr, read_len, data...]
-async fn i2c_transaction(bridge: &Bridge, ch: I2cChannel, msg: &[u8]) -> Result<Option<Vec<u8>>> {
-    let [addr, read_len, data @ ..] = msg else {
-        bail!("I2C message needs at least [addr, read_len]");
+async fn i2c_transaction(bridge: &Bridge, ch: I2cChannel, transaction: &I2cTransaction) -> Result<I2cResponseOp> {
+
+    // Expect request
+    let request = match transaction {
+        I2cTransaction::Request(request) => request,
+        I2cTransaction::Response(_) => return Err(Error::msg("HIL Error : Expected 'I2cTransaction::Request', found 'I2cTransaction::Response'")),
     };
-    let (addr, read_len) = (*addr, u16::from(*read_len));
-    Ok(match (data.is_empty(), read_len) {
-        (true, 0) => bail!("empty I2C transaction"),
-        (true, n) => Some(bridge.i2c_read(ch, addr, n).await?),
-        (false, 0) => { bridge.i2c_write(ch, addr, data)?; None }
-        (false, n) => Some(bridge.i2c_write_read(ch, addr, data, n).await?),
+
+    // Match transaction type
+    Ok(match &request.op {
+        I2cRequestOp::Write(data) => {
+            bridge.i2c_write(ch, request.addr as u8, &data)?;
+            I2cResponseOp::Write
+        },
+        I2cRequestOp::Read(len) => {
+            let response = bridge.i2c_read(ch, request.addr as u8, *len as u16).await?;
+            I2cResponseOp::Read(response)
+        },
     })
 }
 
 fn parse_gpio(s: &str) -> Option<GpioChannel> {
     use GpioChannel::*;
     Some(match s {
-        "adcs_boot" => AdcsBoot, "eps_hb_a" => EpsHbA, "eps_hb_b" => EpsHbB,
-        "gnss_enable" => GnssEnable, "gnss_pwr_oc" => GnssPwrOc,
-        "spad_cdone" => SpadCdone, "spad_pgood" => SpadPgood,
-        "spad_reset" => SpadReset, "spad_bkpcfg" => SpadBkpcfg,
+        "gpoAdcsBoot" => AdcsBoot, "gpoEpsHbA" => EpsHbA, "gpoEpsHbB" => EpsHbB,
+        "gpoGnssEnable" => GnssEnable, "gpiGnssPwrOc" => GnssPwrOc,
+        "gpiSpadCdone" => SpadCdone, "gpiSpadPgood" => SpadPgood,
+        "gpoSpadReset" => SpadReset, "gpoSpadBkpcfg" => SpadBkpcfg,
         _ => return None,
     })
 }
 
 fn parse_i2c(s: &str) -> Option<I2cChannel> {
-    Some(match s { "main" => I2cChannel::Main, "eps" => I2cChannel::Eps, _ => return None })
+    Some(match s { "i2cMain" => I2cChannel::Main, "i2cEps" => I2cChannel::Eps, _ => return None })
 }
 
 fn parse_uart(s: &str) -> Option<UartChannel> {
     use UartChannel::*;
     Some(match s {
-        "adcs" => Adcs, "uhf_a" => UhfA, "uhf_b" => UhfB, "gnss_a" => GnssA,
-        "gnss_b" => GnssB, "adcs_rs422" => AdcsRs422, "spad_rs422" => SpadRs422,
+        "uartAdcs" => Adcs, "uartUhfA" => UhfA, "uartUhfB" => UhfB, "uartGnssA" => GnssA,
+        "uartGnssB" => GnssB, "rs422Adcs" => AdcsRs422, "rs422Spad" => SpadRs422,
         _ => return None,
     })
+}
+
+fn i2c_key(ch: I2cChannel) -> &'static str {
+    match ch {
+        I2cChannel::Main => "main",
+        I2cChannel::Eps => "eps",
+    }
+}
+
+fn uart_key(ch: UartChannel) -> &'static str {
+    use UartChannel::*;
+    match ch {
+        Adcs => "adcs", UhfA => "uhf_a", UhfB => "uhf_b",
+        GnssA => "gnss_a", GnssB => "gnss_b",
+        AdcsRs422 => "adcs_rs422", SpadRs422 => "spad_rs422",
+    }
 }

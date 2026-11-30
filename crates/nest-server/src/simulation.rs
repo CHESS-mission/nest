@@ -5,7 +5,7 @@ use crossbeam_channel::{Receiver, Select, TryRecvError};
 
 use crate::{
     component::{
-        Component, ComponentEvent, ComponentHandle, ComponentParams, LogEntry, hil::HilComponent, mux::MuxComponent, qemu::QemuComponent, wasm::WasmComponent
+        Component, ComponentEvent, ComponentHandle, ComponentParams, LogEntry, debug::DebugComponent, hil::HilComponent, mux::MuxComponent, qemu::QemuComponent, wasm::WasmComponent
     }, environment::{AnySharedEnvironmentVar, SharedEnvironmentVar}, parser::specs::{ComponentTypeSpec, EnvPortTypeSpec, PortTypeSpec, TopologySpec}, ports::{AnyEnvironmentPort, AnySystemPortBuilder, SystemPortBuilder},
 };
 
@@ -163,10 +163,11 @@ impl SimulationBuilder {
             }
 
             match comp.component_type {
-                ComponentTypeSpec::Qemu => { components.insert(comp.name.clone(), Box::new(QemuComponent::from_params(params)?)); },
-                ComponentTypeSpec::Wasm => { components.insert(comp.name.clone(), Box::new(WasmComponent::from_params(params)?)); },
-                ComponentTypeSpec::Mux  => { components.insert(comp.name.clone(), Box::new(MuxComponent::from_params(params)?)); },
-                ComponentTypeSpec::Hil  => { components.insert(comp.name.clone(), Box::new(HilComponent::from_params(params)?)); },
+                ComponentTypeSpec::Qemu     => { components.insert(comp.name.clone(), Box::new(QemuComponent::from_params(params)?)); },
+                ComponentTypeSpec::Wasm     => { components.insert(comp.name.clone(), Box::new(WasmComponent::from_params(params)?)); },
+                ComponentTypeSpec::Mux      => { components.insert(comp.name.clone(), Box::new(MuxComponent::from_params(params)?)); },
+                ComponentTypeSpec::Hil      => { components.insert(comp.name.clone(), Box::new(HilComponent::from_params(params)?)); },
+                ComponentTypeSpec::Debug    => { components.insert(comp.name.clone(), Box::new(DebugComponent::from_params(params)?)); },
             }
         }
 

@@ -247,6 +247,7 @@ Each entry of `components` declares one component:
 | `qemu`  | A QEMU virtual machine (see [QEMU](./components/qemu.md)) |
 | `wasm`  | A custom device loaded as a WebAssembly component (see [WebAssembly](./components/wasm.md)) |
 | `mux`   | A two-channel multiplexer (see [Multiplexer](./components/mux.md)) |
+| `hil`   | An access point to the hardware-in-the-loop hardware bridge (see [HIL](./components/hil.md)) |
 
 A component runs on its own thread, and its name identifies it to clients when
 sending commands and in the events and logs it produces. Names must be unique

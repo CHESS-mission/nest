@@ -35,7 +35,8 @@ pub enum BridgeError {
 
 type Reply = Result<Vec<u8>, BridgeError>;
 type Pool = Arc<Mutex<HashMap<Header, oneshot::Sender<Reply>>>>;
-type Listeners = Arc<Mutex<HashMap<Header, Box<dyn Fn(&[u8]) + Send>>>>;
+type GpioListeners = Arc<Mutex<HashMap<Header, Arc<dyn Fn(bool) + Send + Sync>>>>;
+type UartListeners = Arc<Mutex<HashMap<Header, Box<dyn Fn(&[u8]) + Send>>>>;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 const GRACE_PERIOD: Duration = Duration::from_secs(1);
@@ -43,7 +44,8 @@ const GRACE_PERIOD: Duration = Duration::from_secs(1);
 pub struct Bridge {
     writer: Mutex<Box<dyn serialport::SerialPort>>,
     pool: Pool,
-    listeners: Listeners,
+    gpio_listeners: GpioListeners,
+    uart_listeners: UartListeners,
     alive: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -66,16 +68,18 @@ impl Bridge {
         let reader = port.try_clone()?;
 
         let pool: Pool = Default::default();
-        let listeners: Listeners = Default::default();
+        let gpio_listeners: GpioListeners = Default::default();
+        let uart_listeners: UartListeners = Default::default();
         let alive = Arc::new(AtomicBool::new(true));
 
         let thread = {
-            let (pool, listeners, alive) = (pool.clone(), listeners.clone(), alive.clone());
+            let (pool, gpio_listeners, uart_listeners, alive) =
+                (pool.clone(), gpio_listeners.clone(), uart_listeners.clone(), alive.clone());
             thread::Builder::new()
                 .name("bridge-events".into())
-                .spawn(move || event_thread(reader, pool, listeners, alive))?
+                .spawn(move || event_thread(reader, pool, gpio_listeners, uart_listeners, alive))?
         };
-        Ok(Self { writer: Mutex::new(port), pool, listeners, alive, thread: Some(thread) })
+        Ok(Self { writer: Mutex::new(port), pool, gpio_listeners, uart_listeners, alive, thread: Some(thread) })
     }
 
     fn write(&self, packet: &[u8]) -> Result<(), BridgeError> {
@@ -132,12 +136,36 @@ impl Bridge {
     pub fn gpio_set(&self, ch: GpioChannel) -> Result<(), BridgeError> {
         self.send(Header::Gpio(GpioCommand::Set, ch), &[])
     }
-    pub async fn gpio_get(&self, ch: GpioChannel) -> Result<bool, BridgeError> {
-        let r = self.wait_response(Header::Gpio(GpioCommand::Get, ch), &[]).await?;
-        match (r.as_slice(), r.first().map(|b| Header::from_byte(*b))) {
-            ([_], Some(Ok(Header::Gpio(GpioCommand::Reset, _)))) => Ok(false),
-            ([_], Some(Ok(Header::Gpio(GpioCommand::Set, _)))) => Ok(true),
-            _ => Err(BridgeError::Malformed),
+    pub fn gpio_set_state_listener(
+        &self,
+        ch: GpioChannel,
+        f: impl Fn(bool) + Send + Sync + 'static,
+    ) -> Result<(), BridgeError> {
+        let headers = [
+            Header::Gpio(GpioCommand::Reset, ch),
+            Header::Gpio(GpioCommand::Set, ch),
+        ];
+        let f: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(f);
+
+        let mut map = self.gpio_listeners.lock().unwrap();
+
+        // Check first so a failure doesn't leave one header registered
+        if let Some(h) = headers.iter().find(|h| map.contains_key(*h)) {
+            return Err(BridgeError::ListenerSet(h.clone()));
+        }
+        for h in headers {
+            map.insert(h, f.clone());
+        }
+        Ok(())
+    }
+
+    pub fn gpio_clear_state_listener(&self, ch: GpioChannel) {
+        let headers = vec![
+            Header::Gpio(GpioCommand::Reset, ch),
+            Header::Gpio(GpioCommand::Set, ch)
+        ];
+        for h in headers {
+            self.uart_listeners.lock().unwrap().remove(&h);
         }
     }
 
@@ -182,14 +210,14 @@ impl Bridge {
         -> Result<(), BridgeError>
     {
         let h = Header::Uart(UartCommand::Transmit, ch);
-        let mut map = self.listeners.lock().unwrap();
+        let mut map = self.uart_listeners.lock().unwrap();
         if map.contains_key(&h) { return Err(BridgeError::ListenerSet(h)); }
         map.insert(h, Box::new(f));
         Ok(())
     }
 
     pub fn uart_clear_receive_listener(&self, ch: UartChannel) {
-        self.listeners.lock().unwrap().remove(&Header::Uart(UartCommand::Transmit, ch));
+        self.uart_listeners.lock().unwrap().remove(&Header::Uart(UartCommand::Transmit, ch));
     }
 
     pub fn uart_set_baudrate(&self, ch: UartChannel, baudrate: u32) -> Result<(), BridgeError> {
@@ -224,7 +252,7 @@ fn fail_all(pool: &Pool, mk: impl Fn() -> BridgeError) {
     for (_, tx) in pool.lock().unwrap().drain() { let _ = tx.send(Err(mk())); }
 }
 
-fn event_thread(mut port: Box<dyn serialport::SerialPort>, pool: Pool, listeners: Listeners, alive: Arc<AtomicBool>) {
+fn event_thread(mut port: Box<dyn serialport::SerialPort>, pool: Pool, gpio_listeners: GpioListeners, uart_listeners: UartListeners, alive: Arc<AtomicBool>) {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 256];
 
@@ -255,13 +283,19 @@ fn event_thread(mut port: Box<dyn serialport::SerialPort>, pool: Pool, listeners
                         fail_all(&pool, || BridgeError::Firmware(err.clone()));
                     }
                 }
-                Header::Uart(UartCommand::Transmit, _) => {
-                    if let Some(f) = listeners.lock().unwrap().get(&header) { f(&payload[2..]); }
+                Header::Gpio(GpioCommand::Reset, _) => {
+                    if let Some(f) = gpio_listeners.lock().unwrap().get(&header) {
+                        f(false);
+                    }
                 }
-                Header::Gpio(GpioCommand::Reset | GpioCommand::Set, ch) => {
-                    let req = Header::Gpio(GpioCommand::Get, ch);
-                    if let Some(tx) = pool.lock().unwrap().remove(&req) {
-                        let _ = tx.send(Ok(vec![header.to_byte()]));
+                Header::Gpio(GpioCommand::Set, _) => {
+                    if let Some(f) = gpio_listeners.lock().unwrap().get(&header) {
+                        f(true);
+                    }
+                }
+                Header::Uart(UartCommand::Transmit, _) => {
+                    if let Some(f) = uart_listeners.lock().unwrap().get(&header) {
+                        f(&payload[2..]);
                     }
                 }
                 _ => {

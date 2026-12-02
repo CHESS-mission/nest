@@ -113,11 +113,17 @@ impl Component for HilComponent {
 
             // GPIO: simulation -> bridge
             for g in &self.gpio {
-                let (bridge, channel) = (bridge.clone(), g.channel);
+                let (bridge_tx, channel) = (bridge.clone(), g.channel);
                 dispatcher.register_system_port(&g.port, Box::new(move |msg, _state| {
-                    if msg { bridge.gpio_set(channel)? } else { bridge.gpio_reset(channel)? }
+                    if msg { bridge_tx.gpio_set(channel)? } else { bridge_tx.gpio_reset(channel)? }
                     Ok(HandlerStatus::Ok)
                 }));
+
+                g.port.send(false);
+                let out = g.port.clone();
+                bridge.gpio_set_state_listener(channel, move |state| {
+                    out.send(state);
+                })?;
             }
 
             // UART: simulation -> bridge (handler), bridge -> simulation (listener)
@@ -150,6 +156,9 @@ impl Component for HilComponent {
             dispatcher.start_dispatch(HilState {})?;
 
             // Detach listeners so the bridge can shut down cleanly
+            for g in &self.gpio {
+                bridge.gpio_clear_state_listener(g.channel);
+            }
             for u in &self.uart {
                 bridge.uart_clear_receive_listener(u.channel);
             }

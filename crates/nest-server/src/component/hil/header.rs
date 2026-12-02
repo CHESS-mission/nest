@@ -37,7 +37,7 @@ macro_rules! bits_enum {
 
 // Commands (2 bits, unshifted). Each target has its own enum.
 bits_enum!(BridgeCommand { Status = 0b00, Echo = 0b01, Error = 0b10 });
-bits_enum!(GpioCommand   { Reset = 0b00, Set = 0b01, Get = 0b10 });
+bits_enum!(GpioCommand   { Reset = 0b00, Set = 0b01 });
 bits_enum!(I2cCommand    { Write = 0b00, Read = 0b01, WriteRead = 0b10, SetSpeed = 0b11 });
 bits_enum!(UartCommand   { Transmit = 0b00, SetBaudrate = 0b01, SetStopBits = 0b10, SetParity = 0b11 });
 

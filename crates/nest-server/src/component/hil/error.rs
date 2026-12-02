@@ -12,7 +12,7 @@ pub enum AddressType { Debug, Release }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Code {
-    NotImplementedYet, AssertionError, LogicError, MTUExceeded,
+    NotImplementedYet, AssertionError, LogicError, MTUExceeded, BufferOverflow,
     InvalidTarget, InvalidCommand, InvalidChannel,
     UsbFailure,
     InvalidI2cSpeed, I2cOverUnderrun, I2cAckFailure, I2cArbitrationLost, I2cBusError,
@@ -27,7 +27,7 @@ impl From<u8> for Code {
     fn from(v: u8) -> Self {
         use Code::*;
         match v {
-            0x00 => NotImplementedYet, 0x01 => AssertionError, 0x02 => LogicError, 0x03 => MTUExceeded,
+            0x00 => NotImplementedYet, 0x01 => AssertionError, 0x02 => LogicError, 0x03 => MTUExceeded, 0x04 => BufferOverflow,
             0x10 => InvalidTarget, 0x11 => InvalidCommand, 0x12 => InvalidChannel,
             0x20 => UsbFailure,
             0x30 => InvalidI2cSpeed, 0x31 => I2cOverUnderrun, 0x32 => I2cAckFailure,

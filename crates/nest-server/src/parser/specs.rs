@@ -100,6 +100,8 @@ pub enum ComponentTypeSpec {
     Qemu,
     Wasm,
     Mux,
+    Hil,
+    Debug
 }
 
 impl From<ComponentTypeSpec> for ComponentTypeDTO {
@@ -108,6 +110,8 @@ impl From<ComponentTypeSpec> for ComponentTypeDTO {
             ComponentTypeSpec::Qemu => ComponentTypeDTO::Qemu,
             ComponentTypeSpec::Wasm => ComponentTypeDTO::Wasm,
             ComponentTypeSpec::Mux => ComponentTypeDTO::Mux,
+            ComponentTypeSpec::Hil => ComponentTypeDTO::Hil,
+            ComponentTypeSpec::Debug => ComponentTypeDTO::Hil,
         }
     }
 }

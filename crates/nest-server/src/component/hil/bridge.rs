@@ -63,8 +63,8 @@ impl Bridge {
         println!("Found bridge at {}", info.port_name);
 
         let port = serialport::new(&info.port_name, 115_200)
-            .timeout(Duration::from_millis(1))
-            .open()?;
+            .timeout(Duration::from_millis(1_000))
+            .open().expect("Timeout to open bridge is too tight");
         let reader = port.try_clone()?;
 
         let pool: Pool = Default::default();

@@ -10,6 +10,7 @@ const ADDRESS_TYPE_MASK: u8 = 0x80;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddressType { Debug, Release }
 
+// List of all possible bridge error codes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Code {
     NotImplementedYet, AssertionError, LogicError, MTUExceeded, BufferOverflow,
@@ -19,10 +20,10 @@ pub enum Code {
     InvalidUartBaudrate, InvalidUartStopBits, InvalidUartParity,
     UartOverrun, UartNoiseError, UartFramingError, UartParityError,
     DmaTransferError, DmaDirectModeError, DmaFifoError,
-    /// Firmware newer than this host library: don't panic, keep the raw value
     Unknown(u8),
 }
 
+// Match codes to their 7 bit representations
 impl From<u8> for Code {
     fn from(v: u8) -> Self {
         use Code::*;
@@ -40,6 +41,7 @@ impl From<u8> for Code {
     }
 }
 
+// Unpacked error fields
 #[derive(Debug, Clone)]
 pub struct FirmwareError {
     pub address_type: AddressType,
@@ -48,7 +50,8 @@ pub struct FirmwareError {
 }
 
 impl FirmwareError {
-    /// Payload layout: u32 LE address, then one byte (bit 7 = build type, bits 0..7 = code)
+
+    // Deserialize fields
     pub fn parse(payload: &[u8]) -> Option<Self> {
         let address = u32::from_le_bytes(payload.get(..4)?.try_into().ok()?);
         let flags = *payload.get(4)?;
@@ -59,7 +62,7 @@ impl FirmwareError {
         })
     }
 
-    /// Resolve the address against the firmware ELF (reads files, so call it on demand)
+    // Resolve the address against the firmware ELF (reads files, so call it on demand)
     pub fn traceback(&self) -> String {
         let build = match self.address_type { AddressType::Debug => "debug", AddressType::Release => "release" };
         let header = format!("{:?} raised at address 0x{:08X} in {build} build", self.code, self.address);
@@ -104,7 +107,7 @@ impl fmt::Display for FirmwareError {
 }
 impl std::error::Error for FirmwareError {}
 
-/// Demangle a C++ symbol, keeping GCC suffixes like ".part.0". Falls back to the raw name.
+// Demangle a C++ symbol, keeping GCC suffixes like ".part.0". Falls back to the raw name.
 fn demangle(name: &str) -> String {
     let (base, suffix) = name.split_at(name.find('.').unwrap_or(name.len()));
     match cpp_demangle::Symbol::new(base) {
@@ -113,22 +116,24 @@ fn demangle(name: &str) -> String {
     }
 }
 
-/// Name of the function whose symbol range contains addr.
+// Name of the function whose symbol range contains addr.
 fn find_function(elf_path: &Path, addr: u64) -> Option<String> {
     let data = fs::read(elf_path).ok()?;
     let file = object::File::parse(&*data).ok()?;
     file.symbols()
         .filter(|s| s.kind() == SymbolKind::Text)
         .find(|s| {
-            let start = s.address() & !1;                 // drop the Thumb bit
+
+            // drop the Thumb bit
+            let start = s.address() & !1;
             start <= addr && addr < start + s.size()
         })
         .and_then(|s| s.name().ok())
         .map(demangle)
 }
 
-/// (source file, line) of the line table row covering addr.
-/// addr2line handles DWARF 4/5 file numbering and joins comp_dir for us.
+// (source file, line) of the line table row covering addr.
+// addr2line handles DWARF 4/5 file numbering and joins comp_dir for us.
 fn find_line(elf_path: &Path, addr: u64) -> Option<(String, u32)> {
     let loader = addr2line::Loader::new(elf_path).ok()?;
     let loc = loader.find_location(addr).ok()??;

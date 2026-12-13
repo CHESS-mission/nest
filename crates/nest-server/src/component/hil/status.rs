@@ -8,6 +8,7 @@ pub enum StatusError {
     BadLength(usize),
 }
 
+// Status struct, fields of bridge status packet (used for debug telemetry)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
     pub loop_cycles: u32,
@@ -15,6 +16,7 @@ pub struct Status {
     pub upstream_transfers: u32,
 }
 
+// Deserialization
 impl Status {
     pub fn from_bytes(b: &[u8]) -> Result<Self, StatusError> {
         if b.len() != STATUS_SIZE { return Err(StatusError::BadLength(b.len())); }
@@ -23,7 +25,7 @@ impl Status {
     }
 }
 
-/// 1234567 -> "1'234'567"
+// Format with thousands separator : 1234567 -> "1'234'567"
 fn fmt_grouped(n: u32) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
@@ -34,6 +36,7 @@ fn fmt_grouped(n: u32) -> String {
     out
 }
 
+// Apply format to all fields when printed
 impl fmt::Display for Status {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Bridge status : ↺ {} cycles, ↓ {} bytes, ↑ {} bytes",

@@ -41,7 +41,7 @@ struct UartConfig {
 pub struct HilConfig {
     #[serde(default)]
     i2c: HashMap<String, I2cConfig>,
-    #[serde(default)] // was missing: an I2C-only setup would fail to parse
+    #[serde(default)]
     uart: HashMap<String, UartConfig>,
 }
 
@@ -77,8 +77,11 @@ pub struct HilComponent {
 
 impl Component for HilComponent {
     fn start(self: Box<Self>, _sim_start_time: Instant) -> Result<ComponentHandle> {
+
         // Connect and configure before spawning: a missing board fails startup immediately
         let bridge = Arc::new(Bridge::open()?);
+
+        // Apply given I2Cs and UARTs configuration for the whole session
         for i in &self.i2c {
             bridge.i2c_set_speed(i.channel, i.speed)?;
         }
@@ -88,14 +91,15 @@ impl Component for HilComponent {
             bridge.uart_set_parity(u.channel, u.parity)?;
         }
 
+        // Build component handle
         let handle = ComponentHandle::start(move |command_receiver, event_sender, logger, _status| {
-            let logger = &logger; // lets `move` closures below copy a reference
+            let logger = &logger;
             let rt = Arc::new(
                 tokio::runtime::Builder::new_current_thread().enable_time().build()?,
             );
             let mut dispatcher = MessageDispatcher::<HilState>::new();
 
-            // Basic commands (same as Mux)
+            // Basic commands
             dispatcher.register(command_receiver, Box::new(|msg, _state| {
                 match msg {
                     ComponentHandleCommand::Stop => {
@@ -111,37 +115,47 @@ impl Component for HilComponent {
                 Ok(HandlerStatus::Ok)
             }));
 
-            // GPIO: simulation -> bridge
+            // Register GPIO events
             for g in &self.gpio {
+                
+                // Asynchronous downstream (sim -> bridge)
                 let (bridge_tx, channel) = (bridge.clone(), g.channel);
                 dispatcher.register_system_port(&g.port, Box::new(move |msg, _state| {
                     if msg { bridge_tx.gpio_set(channel)? } else { bridge_tx.gpio_reset(channel)? }
                     Ok(HandlerStatus::Ok)
                 }));
 
+                // Reset GPIO state on sim side to match bridge reset state
                 g.port.send(false);
+
+                // Asynchronous upstream (bridge -> sim)
                 let out = g.port.clone();
                 bridge.gpio_set_state_listener(channel, move |state| {
                     out.send(state);
                 })?;
             }
 
-            // UART: simulation -> bridge (handler), bridge -> simulation (listener)
+            // Register UART events
             for u in &self.uart {
+
+                // Asynchronous downstream (sim -> bridge)
                 let (bridge_tx, channel) = (bridge.clone(), u.channel);
                 dispatcher.register_system_port(&u.port, Box::new(move |msg: BytesMessage, _state| {
                     bridge_tx.uart_transmit(channel, &msg)?;
                     Ok(HandlerStatus::Ok)
                 }));
 
-                let out = u.port.clone(); // runs on the bridge reader thread
+                // Asynchronous upstream (bridge -> sim)
+                let out = u.port.clone();
                 bridge.uart_set_receive_listener(channel, move |data| {
-                    out.send(data.to_vec()); // ASSUMPTION: adjust conversion to your BytesMessage
+                    out.send(data.to_vec());
                 })?;
             }
 
-            // I2C: request/response through the bridge
+            // Register I2C events
             for i in &self.i2c {
+
+                // Asynchronous downstream + synchronous upstream (sim -> bridge -> sim)
                 let (bridge, rt, channel) = (bridge.clone(), rt.clone(), i.channel);
                 let reply_port = i.port.clone();
                 dispatcher.register_system_port(&i.port, Box::new(move |msg: I2cMessage, _state| {
@@ -153,9 +167,10 @@ impl Component for HilComponent {
                 }));
             }
 
+            // Run components until stopped or if an error occurs
             dispatcher.start_dispatch(HilState {})?;
 
-            // Detach listeners so the bridge can shut down cleanly
+            // Cleanup listeners on bridge side
             for g in &self.gpio {
                 bridge.gpio_clear_state_listener(g.channel);
             }
@@ -173,34 +188,49 @@ impl Component for HilComponent {
     where
         Self: Sized,
     {
+        // Read configuration from YAML
         let mut comp = Self::default();
         let config = serde_json::from_value::<HilConfig>(params.config().clone())?;
 
+        // For each declared system port
         let names: Vec<String> = params.system_ports.keys().cloned().collect();
         for name in names {
             let port = params.system_ports.remove(&name).unwrap();
 
+            // GPIOs
             if let Some(channel) = parse_gpio(&name) {
                 comp.gpio.push(GpioPort { channel, port: port.into_bool()? });
-            } else if let Some(channel) = parse_i2c(&name) {
+            }
+            
+            // I2Cs
+            else if let Some(channel) = parse_i2c(&name) {
                 let key = i2c_key(channel);
                 let cfg = config.i2c.get(key)
                     .ok_or_else(|| anyhow!("Missing i2c config '{key}' for port '{name}'"))?;
+
+                // Parse speed setting
                 let speed = match cfg.speed.to_lowercase().as_str() {
                     "slow" => I2cSpeed::Slow,
                     "fast" => I2cSpeed::Fast,
                     s => bail!("Invalid I2C speed '{s}' for '{key}' (expected slow or fast)"),
                 };
                 comp.i2c.push(I2cPort { channel, speed, port: port.into_i2c()? });
-            } else if let Some(channel) = parse_uart(&name) {
+            }
+            
+            // UARTs
+            else if let Some(channel) = parse_uart(&name) {
                 let key = uart_key(channel);
                 let cfg = config.uart.get(key)
                     .ok_or_else(|| anyhow!("Missing uart config '{key}' for port '{name}'"))?;
+
+                // Parse stop bits setting
                 let stop_bits = match cfg.stopbits {
                     1 => UartStopBits::One,
                     2 => UartStopBits::Two,
                     s => bail!("Invalid UART stopbits '{s}' for '{key}' (expected 1 or 2)"),
                 };
+
+                // Parse parity setting
                 let parity = match cfg.parity.to_lowercase().as_str() {
                     "none" => UartParity::No,
                     "even" => UartParity::Even,
@@ -233,7 +263,7 @@ impl Component for HilComponent {
 
 async fn i2c_transaction(bridge: &Bridge, ch: I2cChannel, transaction: &I2cTransaction) -> Result<I2cResponseOp> {
 
-    // Expect request
+    // Expect request (sim is master, act as slave)
     let request = match transaction {
         I2cTransaction::Request(request) => request,
         I2cTransaction::Response(_) => return Err(Error::msg("HIL Error : Expected 'I2cTransaction::Request', found 'I2cTransaction::Response'")),
@@ -251,6 +281,8 @@ async fn i2c_transaction(bridge: &Bridge, ch: I2cChannel, transaction: &I2cTrans
         },
     })
 }
+
+// System ports names
 
 fn parse_gpio(s: &str) -> Option<GpioChannel> {
     use GpioChannel::*;
@@ -275,6 +307,8 @@ fn parse_uart(s: &str) -> Option<UartChannel> {
         _ => return None,
     })
 }
+
+// Configuration keys
 
 fn i2c_key(ch: I2cChannel) -> &'static str {
     match ch {

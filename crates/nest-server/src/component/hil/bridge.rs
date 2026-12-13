@@ -13,10 +13,12 @@ use crate::{
     component::hil::status::{Status, StatusError},
 };
 
+// Ports settings
 #[derive(Debug, Clone, Copy)] #[repr(u8)] pub enum I2cSpeed { Slow = 0, Fast = 1 }
 #[derive(Debug, Clone, Copy)] #[repr(u8)] pub enum UartStopBits { One = 0, Two = 1 }
 #[derive(Debug, Clone, Copy)] #[repr(u8)] pub enum UartParity { No = 0, Even = 1, Odd = 2 }
 
+// Firmware with possible host side errors
 #[derive(Debug, thiserror::Error)]
 pub enum BridgeError {
     #[error("device not found")] NotFound,
@@ -51,9 +53,12 @@ pub struct Bridge {
 }
 
 impl Bridge {
+
+    // STM32 USB CDC VID and PID
     const VID: u16 = 1155;
     const PID: u16 = 22336;
 
+    // Automatically find and open serial port
     pub fn open() -> Result<Self, BridgeError> {
         let info = serialport::available_ports()?
             .into_iter()
@@ -116,7 +121,7 @@ impl Bridge {
         Ok(u16::try_from(n).map_err(|_| BridgeError::TooLong)?.to_le_bytes())
     }
 
-    // ---- Bridge commands ----
+    // Bridge commands
     pub async fn bridge_status(&self) -> Result<Status, BridgeError> {
         let r = self.wait_response(Header::Bridge(BridgeCommand::Status), &[]).await?;
         Ok(Status::from_bytes(&r)?)
@@ -129,7 +134,7 @@ impl Bridge {
         Ok(String::from_utf8_lossy(r.get(2..).ok_or(BridgeError::Malformed)?).into_owned())
     }
 
-    // ---- GPIO ----
+    // GPIO commands
     pub fn gpio_reset(&self, ch: GpioChannel) -> Result<(), BridgeError> {
         self.send(Header::Gpio(GpioCommand::Reset, ch), &[])
     }
@@ -169,7 +174,7 @@ impl Bridge {
         }
     }
 
-    // ---- I2C ----
+    // I2C commands
     pub fn i2c_write(&self, ch: I2cChannel, address: u8, data: &[u8]) -> Result<(), BridgeError> {
         let mut p = vec![address];
         p.extend_from_slice(&Self::len16(data.len())?);
@@ -199,7 +204,7 @@ impl Bridge {
         self.send(Header::I2c(I2cCommand::SetSpeed, ch), &[speed as u8])
     }
 
-    // ---- UART ----
+    // UART commands
     pub fn uart_transmit(&self, ch: UartChannel, data: &[u8]) -> Result<(), BridgeError> {
         let mut p = Self::len16(data.len())?.to_vec();
         p.extend_from_slice(data);
@@ -230,13 +235,15 @@ impl Bridge {
         self.send(Header::Uart(UartCommand::SetParity, ch), &[p as u8])
     }
 
-    // ---- Shutdown (the __exit__ equivalent) ----
+    // Close serial port
     pub fn close(&mut self) {
+
         // Let pending requests finish (bounded, so a dead reader can't hang us)
         let deadline = Instant::now() + Duration::from_secs(5);
         while !self.pool.lock().unwrap().is_empty() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
+
         // Grace period so late firmware errors aren't missed
         thread::sleep(GRACE_PERIOD);
         self.alive.store(false, Ordering::Relaxed);
@@ -252,6 +259,7 @@ fn fail_all(pool: &Pool, mk: impl Fn() -> BridgeError) {
     for (_, tx) in pool.lock().unwrap().drain() { let _ = tx.send(Err(mk())); }
 }
 
+// Continuously read serial port bytes to decode incoming packets
 fn event_thread(mut port: Box<dyn serialport::SerialPort>, pool: Pool, gpio_listeners: GpioListeners, uart_listeners: UartListeners, alive: Arc<AtomicBool>) {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 256];
@@ -264,19 +272,23 @@ fn event_thread(mut port: Box<dyn serialport::SerialPort>, pool: Pool, gpio_list
         }
 
         while buf.len() >= HEADER_SIZE {
+
             // A bad header means the stream is out of sync: drop the byte and notify callers
             let header = match Header::from_byte(buf[0]) {
                 Ok(h) => h,
                 Err(e) => { buf.remove(0); fail_all(&pool, || BridgeError::Header(e.clone())); continue; }
             };
+
+            // Header decoded, wait until all whole packet is received
             let size = match header.packet_size(&buf) {
                 Ok(Some(s)) => s,
                 Ok(None) => break,
                 Err(e) => { buf.remove(0); fail_all(&pool, || BridgeError::Header(e.clone())); continue; }
             };
+
+            // Call target callback with full packet
             let payload: Vec<u8> = buf[HEADER_SIZE..size].to_vec();
             buf.drain(..size);
-
             match header {
                 Header::Bridge(BridgeCommand::Error) => {
                     if let Some(err) = FirmwareError::parse(&payload) {

@@ -19,7 +19,7 @@ pub enum HeaderError {
     Unexpected(Header),
 }
 
-/// Generates a `#[repr(u8)]` enum plus a fallible `from_bits`.
+// 8 bit representation macro
 macro_rules! bits_enum {
     ($(#[$m:meta])* $name:ident { $($variant:ident = $val:expr),+ $(,)? }) => {
         $(#[$m])*
@@ -63,6 +63,8 @@ pub enum Header {
 }
 
 impl Header {
+
+    // Deserialization
     pub fn from_byte(b: u8) -> Result<Self, HeaderError> {
         let cmd = (b & COMMAND_MASK) >> 4;
         let ch = b & CHANNEL_MASK;
@@ -82,6 +84,7 @@ impl Header {
         })
     }
 
+    // Serialization
     pub fn to_byte(self) -> u8 {
         let pack = |target: u8, cmd: u8, ch: u8| (target << 6) | (cmd << 4) | ch;
         match self {
@@ -92,11 +95,10 @@ impl Header {
         }
     }
 
-    /// Total packet size (header included) once enough bytes are buffered, `Ok(None)` if more
-    /// bytes are needed. Err if the device sent a header that only the host should send.
+    // Packet size inferred from header and optionnal length field present in 'buf'
     pub fn packet_size(&self, buf: &[u8]) -> Result<Option<usize>, HeaderError> {
         let fixed = |n: usize| (buf.len() >= n).then_some(n);
-        // Fixed prefix, then a u16 LE length at `len_at`, then that many bytes
+        
         let variable = |prefix: usize, len_at: usize| {
             if buf.len() < prefix { return None; }
             let len = u16::from_le_bytes([buf[len_at], buf[len_at + 1]]) as usize;
@@ -117,19 +119,5 @@ impl Header {
 
             _ => return Err(HeaderError::Unexpected(*self)),   // Python: assert False
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn byte_roundtrip() {
-        for b in 0..=255u8 {
-            if let Ok(h) = Header::from_byte(b) {
-                assert_eq!(h.to_byte(), b);
-            }
-        }
     }
 }

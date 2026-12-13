@@ -52,8 +52,7 @@ bits_enum!(UartChannel {
     AdcsRs422 = 0b0101, SpadRs422 = 0b0110,
 });
 
-/// Only valid (target, command, channel) combinations are representable.
-/// The bridge target has a single channel (0), so it carries none.
+// Only valid (target, command, channel) combinations are representable
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Header {
     Bridge(BridgeCommand),

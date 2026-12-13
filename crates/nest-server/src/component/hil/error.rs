@@ -1,8 +1,10 @@
-use std::{fmt, fs, path::Path};
-use object::{Object, ObjectSymbol, SymbolKind};
+use std::{borrow::Cow, fmt, fs, path::Path};
+use addr2line::gimli;
+use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
 
-const DEBUG_ELF_PATH: &str = "./Firmware/Debug/nest-fw-bridge.elf";
-const RELEASE_ELF_PATH: &str = "./Firmware/Release/nest-fw-bridge.elf";
+// Embedded at compile time: both files must exist when building
+const DEBUG_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/elf/debug/nest-fw-bridge.elf"));
+const RELEASE_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/elf/release/nest-fw-bridge.elf"));
 
 const ERROR_CODE_MASK: u8 = 0x7F;
 const ADDRESS_TYPE_MASK: u8 = 0x80;
@@ -62,25 +64,24 @@ impl FirmwareError {
         })
     }
 
-    // Resolve the address against the firmware ELF (reads files, so call it on demand)
+    // Resolve the address against the firmware ELF (parses DWARF and reads sources, so call it on demand)
     pub fn traceback(&self) -> String {
         let build = match self.address_type { AddressType::Debug => "debug", AddressType::Release => "release" };
         let header = format!("{:?} raised at address 0x{:08X} in {build} build", self.code, self.address);
 
-        let elf_path = Path::new(match self.address_type {
-            AddressType::Debug => DEBUG_ELF_PATH,
-            AddressType::Release => RELEASE_ELF_PATH,
-        });
-        if !elf_path.exists() {
-            return format!("{header}\n  Firmware ELF not found ({}), it is needed to resolve the address.",
-                           elf_path.display());
-        }
+        let elf = match self.address_type {
+            AddressType::Debug => DEBUG_ELF,
+            AddressType::Release => RELEASE_ELF,
+        };
+        let Ok(elf) = object::File::parse(elf) else {
+            return format!("{header}\n  The embedded firmware ELF could not be parsed.");
+        };
 
         // Return addresses point after the call: drop the Thumb bit, step back into the call
         let addr = u64::from(self.address & !1).saturating_sub(2);
 
-        let function = find_function(elf_path, addr);
-        let location = find_line(elf_path, addr);
+        let function = find_function(&elf, addr);
+        let location = find_line(&elf, addr);
 
         if function.is_none() && location.is_none() {
             return format!("{header}\n  Address not in the ELF, the firmware probably does not match it.");
@@ -117,9 +118,7 @@ fn demangle(name: &str) -> String {
 }
 
 // Name of the function whose symbol range contains addr.
-fn find_function(elf_path: &Path, addr: u64) -> Option<String> {
-    let data = fs::read(elf_path).ok()?;
-    let file = object::File::parse(&*data).ok()?;
+fn find_function(file: &object::File, addr: u64) -> Option<String> {
     file.symbols()
         .filter(|s| s.kind() == SymbolKind::Text)
         .find(|s| {
@@ -134,9 +133,18 @@ fn find_function(elf_path: &Path, addr: u64) -> Option<String> {
 
 // (source file, line) of the line table row covering addr.
 // addr2line handles DWARF 4/5 file numbering and joins comp_dir for us.
-fn find_line(elf_path: &Path, addr: u64) -> Option<(String, u32)> {
-    let loader = addr2line::Loader::new(elf_path).ok()?;
-    let loc = loader.find_location(addr).ok()??;
+fn find_line(file: &object::File, addr: u64) -> Option<(String, u32)> {
+    let endian = if file.is_little_endian() { gimli::RunTimeEndian::Little } else { gimli::RunTimeEndian::Big };
+    let sections = gimli::DwarfSections::load(|id| -> Result<_, object::Error> {
+        match file.section_by_name(id.name()) {
+            Some(section) => section.uncompressed_data(),
+            None => Ok(Cow::Borrowed(&[][..])),
+        }
+    })
+    .ok()?;
+    let dwarf = sections.borrow(|data| gimli::EndianSlice::new(data, endian));
+    let context = addr2line::Context::from_dwarf(dwarf).ok()?;
+    let loc = context.find_location(addr).ok()??;
     Some((loc.file?.to_string(), loc.line?))
 }
 

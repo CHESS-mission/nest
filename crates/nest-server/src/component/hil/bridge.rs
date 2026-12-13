@@ -1,11 +1,8 @@
 use std::{
-    collections::HashMap,
-    io::{Read, Write},
-    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    collections::HashMap, io::{Read, Write}, ops::Deref, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread::{self, JoinHandle}, time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
+use tokio_util::io::simplex::new;
 
 use crate::{
     component::hil::error::FirmwareError,
@@ -37,6 +34,7 @@ pub enum BridgeError {
 
 type Reply = Result<Vec<u8>, BridgeError>;
 type Pool = Arc<Mutex<HashMap<Header, oneshot::Sender<Reply>>>>;
+type ErrorListener = Arc<Mutex<Option<Box<dyn Fn(FirmwareError) + Send + Sync>>>>;
 type GpioListeners = Arc<Mutex<HashMap<Header, Arc<dyn Fn(bool) + Send + Sync>>>>;
 type UartListeners = Arc<Mutex<HashMap<Header, Box<dyn Fn(&[u8]) + Send>>>>;
 
@@ -46,6 +44,7 @@ const GRACE_PERIOD: Duration = Duration::from_secs(1);
 pub struct Bridge {
     writer: Mutex<Box<dyn serialport::SerialPort>>,
     pool: Pool,
+    error_listener: ErrorListener,
     gpio_listeners: GpioListeners,
     uart_listeners: UartListeners,
     alive: Arc<AtomicBool>,
@@ -73,18 +72,19 @@ impl Bridge {
         let reader = port.try_clone()?;
 
         let pool: Pool = Default::default();
+        let error_listener: ErrorListener = Default::default();
         let gpio_listeners: GpioListeners = Default::default();
         let uart_listeners: UartListeners = Default::default();
         let alive = Arc::new(AtomicBool::new(true));
 
         let thread = {
-            let (pool, gpio_listeners, uart_listeners, alive) =
-                (pool.clone(), gpio_listeners.clone(), uart_listeners.clone(), alive.clone());
+            let (pool, error_listener, gpio_listeners, uart_listeners, alive) =
+                (pool.clone(), error_listener.clone(), gpio_listeners.clone(), uart_listeners.clone(), alive.clone());
             thread::Builder::new()
                 .name("bridge-events".into())
-                .spawn(move || event_thread(reader, pool, gpio_listeners, uart_listeners, alive))?
+                .spawn(move || event_thread(reader, pool, error_listener, gpio_listeners, uart_listeners, alive))?
         };
-        Ok(Self { writer: Mutex::new(port), pool, gpio_listeners, uart_listeners, alive, thread: Some(thread) })
+        Ok(Self { writer: Mutex::new(port), pool, error_listener, gpio_listeners, uart_listeners, alive, thread: Some(thread) })
     }
 
     fn write(&self, packet: &[u8]) -> Result<(), BridgeError> {
@@ -132,6 +132,10 @@ impl Bridge {
         p.extend_from_slice(message.as_bytes());
         let r = self.wait_response(Header::Bridge(BridgeCommand::Echo), &p).await?;
         Ok(String::from_utf8_lossy(r.get(2..).ok_or(BridgeError::Malformed)?).into_owned())
+    }
+
+    pub fn bridge_set_error_listener(&self, f: impl Fn(FirmwareError) + Send + Sync + 'static) {
+        *self.error_listener.lock().unwrap() = Some(Box::new(f));
     }
 
     // GPIO commands
@@ -260,7 +264,7 @@ fn fail_all(pool: &Pool, mk: impl Fn() -> BridgeError) {
 }
 
 // Continuously read serial port bytes to decode incoming packets
-fn event_thread(mut port: Box<dyn serialport::SerialPort>, pool: Pool, gpio_listeners: GpioListeners, uart_listeners: UartListeners, alive: Arc<AtomicBool>) {
+fn event_thread(mut port: Box<dyn serialport::SerialPort>, pool: Pool, error_listener: ErrorListener, gpio_listeners: GpioListeners, uart_listeners: UartListeners, alive: Arc<AtomicBool>) {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 256];
 
@@ -292,6 +296,9 @@ fn event_thread(mut port: Box<dyn serialport::SerialPort>, pool: Pool, gpio_list
             match header {
                 Header::Bridge(BridgeCommand::Error) => {
                     if let Some(err) = FirmwareError::parse(&payload) {
+                        if let Some(callback) = error_listener.lock().unwrap().deref() {
+                            callback(err.clone());
+                        }
                         fail_all(&pool, || BridgeError::Firmware(err.clone()));
                     }
                 }

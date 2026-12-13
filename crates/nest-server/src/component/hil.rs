@@ -115,6 +115,12 @@ impl Component for HilComponent {
                 Ok(HandlerStatus::Ok)
             }));
 
+            // Register error listener
+            let error_logger = logger.clone();
+            bridge.bridge_set_error_listener(move |error| {
+                let _ = error_logger.error(error.traceback());
+            });
+
             // Register GPIO events
             for g in &self.gpio {
                 

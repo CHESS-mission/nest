@@ -3,8 +3,8 @@ use addr2line::gimli;
 use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
 
 // Embedded at compile time: both files must exist when building
-const DEBUG_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/elf/debug/nest-fw-bridge.elf"));
-const RELEASE_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/elf/release/nest-fw-bridge.elf"));
+const DEBUG_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/component/hil/elf/debug/nest-fw-bridge.elf"));
+const RELEASE_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/component/hil/elf/release/nest-fw-bridge.elf"));
 
 const ERROR_CODE_MASK: u8 = 0x7F;
 const ADDRESS_TYPE_MASK: u8 = 0x80;

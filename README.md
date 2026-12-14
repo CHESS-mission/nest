@@ -30,6 +30,7 @@ Then the `server` release binary can be built using [Cargo
 Leptos](https://github.com/leptos-rs/cargo-leptos):
 
 ```bash
+sudo apt install libudev-dev pkg-config
 cargo install --locked cargo-leptos
 cargo leptos build --release
 ```
@@ -79,6 +80,13 @@ You may also directly pass arguments to NEST by appending them to the command.
 
 ```bash
 docker run --rm -p 3000:3000 --shm-size=2g nest-server:latest --help
+```
+
+> [!NOTE]
+> If you want to allow the container to access USB devices (required for the HIL component), you must run the following command. On Windows you must bind the device to WSL with `usbipd` as well.
+
+```bash
+docker run --rm -p 3000:3000 --shm-size=2g -v /dev:/dev --device-cgroup-rule="c 166:* rmw" nest-server:latest
 ```
 
 ## Documentation

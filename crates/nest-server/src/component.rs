@@ -1,3 +1,5 @@
+pub mod debug;
+pub mod hil;
 pub mod mux;
 pub mod qemu;
 pub mod wasm;

@@ -14,7 +14,7 @@ RUN cp cargo-binstall /usr/local/cargo/bin
 
 # Install required tools
 RUN apt-get update -y \
- && apt-get install -y --no-install-recommends clang
+ && apt-get install -y --no-install-recommends clang libudev-dev pkg-config
 
 # Install cargo-leptos
 RUN cargo binstall cargo-leptos -y

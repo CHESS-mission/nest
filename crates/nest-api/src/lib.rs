@@ -260,6 +260,8 @@ pub enum ComponentTypeDTO {
     Qemu,
     Wasm,
     Mux,
+    Hil,
+    Debug,
 }
 
 #[derive(Clone, Debug)]
